@@ -1,4 +1,4 @@
-import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process'
+import { type ChildProcess, type ChildProcessWithoutNullStreams, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createWriteStream, statSync, type WriteStream } from 'node:fs'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
@@ -322,6 +322,85 @@ type PatchChange = AddFileChange | DeleteFileChange | UpdateFileChange
 
 let nextSessionId = 1
 const runningSessions = new Map<number, RunningSession>()
+const STOP_GRACE_MS = 3_000
+
+/** Local commands that have not closed yet, sync or background. */
+const liveCommands = new Set<ChildProcess>()
+
+// Last resort when Pi exits without session_shutdown (crash, dead terminal):
+// there is no time left for a grace period. Registered only while commands
+// are live, so reloading the extension does not pile up listeners.
+function killLiveCommandsOnExit(): void {
+  for (const child of liveCommands) signalCommand(child, 'SIGKILL')
+}
+
+/**
+ * Starts a local command. On POSIX it leads its own process group, so stopping
+ * it also stops whatever its shell started (pipelines, foreground and
+ * background jobs) instead of leaving them orphaned.
+ */
+function spawnCommand(command: string[], cwd: string): ChildProcessWithoutNullStreams {
+  const child = spawn(command[0] as string, command.slice(1), {
+    cwd,
+    env: process.env,
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+  })
+  if (liveCommands.size === 0) process.on('exit', killLiveCommandsOnExit)
+  liveCommands.add(child)
+  child.once('close', () => {
+    liveCommands.delete(child)
+    if (liveCommands.size === 0) process.off('exit', killLiveCommandsOnExit)
+  })
+  return child
+}
+
+/** Signals the process group of a command started by spawnCommand. */
+function signalCommand(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (process.platform !== 'win32' && child.pid !== undefined) {
+    try {
+      process.kill(-child.pid, signal)
+      return
+    } catch {
+      // The group has no processes left; the direct child is the only candidate.
+    }
+  }
+  child.kill(signal)
+}
+
+/** Resolves when `done` settles or `ms` elapses, whichever is first, without leaving a timer behind. */
+async function settleWithin(done: Promise<void>, ms: number, signal?: AbortSignal): Promise<void> {
+  const timer = new AbortController()
+  const abort = () => timer.abort()
+  if (signal?.aborted) abort()
+  signal?.addEventListener('abort', abort, { once: true })
+  try {
+    await Promise.race([done, wait(ms, timer.signal)])
+  } finally {
+    timer.abort()
+    signal?.removeEventListener('abort', abort)
+  }
+}
+
+/** SIGTERM to the command's process group, then SIGKILL if it is still running after the grace period. */
+async function terminateCommand(
+  child: ChildProcess,
+  closed: Promise<void>,
+  isClosed: () => boolean,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (isClosed()) return
+  signalCommand(child, 'SIGTERM')
+  await settleWithin(closed, STOP_GRACE_MS, signal)
+  if (isClosed()) return
+  signalCommand(child, 'SIGKILL')
+  await settleWithin(closed, STOP_GRACE_MS, signal)
+}
+
+function terminateSession(session: RunningSession, signal?: AbortSignal): Promise<void> {
+  session.killed = true
+  return terminateCommand(session.child, session.done, () => session.exitCode !== undefined, signal)
+}
 
 function stripAtPrefix(value: string): string {
   return value.startsWith('@') ? value.slice(1) : value
@@ -463,14 +542,18 @@ async function runCommandToCompletion(
   }
 
   return new Promise((resolve, reject) => {
-    const child = spawn(command[0] as string, command.slice(1), {
-      cwd,
-      env: process.env,
-      windowsHide: true,
-    })
+    const child = spawnCommand(command, cwd)
     let output = ''
     let settled = false
     let timedOut = false
+    let closed = false
+    const closing = new Promise<void>((resolveClose) =>
+      child.once('close', () => {
+        closed = true
+        resolveClose()
+      }),
+    )
+    const terminate = () => void terminateCommand(child, closing, () => closed)
 
     const finish = (exitCode: number | null) => {
       if (settled) return
@@ -488,11 +571,11 @@ async function runCommandToCompletion(
 
     const timeout = setTimeout(() => {
       timedOut = true
-      child.kill('SIGTERM')
+      terminate()
     }, timeoutMs)
 
     const onAbort = () => {
-      child.kill('SIGTERM')
+      terminate()
       fail(new Error('Command aborted'))
     }
 
@@ -519,11 +602,7 @@ function spawnManagedSession(command: string[], cwd: string): RunningSession {
   }
 
   const id = nextSessionId++
-  const child = spawn(command[0] as string, command.slice(1), {
-    cwd,
-    env: process.env,
-    windowsHide: true,
-  })
+  const child = spawnCommand(command, cwd)
   const logPath = path.join(tmpdir(), `pi-exec-${process.pid}-${id}.log`)
   const session: RunningSession = {
     id,
@@ -574,10 +653,7 @@ async function waitForSessionOutput(
   await Promise.race([
     session.done,
     wait(yieldTimeMs, signal).then((result) => {
-      if (result === 'aborted') {
-        session.killed = true
-        session.child.kill('SIGTERM')
-      }
+      if (result === 'aborted') void terminateSession(session)
     }),
   ])
 }
@@ -933,7 +1009,6 @@ function localObserver(session: RunningSession): ExecObserver {
 }
 
 const EXEC_STATUS_KEY = 'codex-exec'
-const STOP_GRACE_MS = 3_000
 
 interface TrackedSession {
   id: number
@@ -1075,13 +1150,7 @@ export default function codexTools(pi: ExtensionAPI) {
     entry.stoppedByUser = true
     const local = runningSessions.get(entry.id)
     if (local) {
-      local.killed = true
-      if (local.exitCode === undefined) local.child.kill('SIGTERM')
-      await Promise.race([local.done, wait(STOP_GRACE_MS, signal)])
-      if (local.exitCode === undefined) {
-        local.child.kill('SIGKILL')
-        await Promise.race([local.done, wait(STOP_GRACE_MS, signal)])
-      }
+      await terminateSession(local, signal)
       const result = await buildUnifiedExecResult(local, Date.now(), undefined)
       return `Stopped session ${entry.id} (${entry.command}).\n${result.content[0]?.text ?? ''}`
     }
@@ -1222,14 +1291,9 @@ export default function codexTools(pi: ExtensionAPI) {
       const session = spawnManagedSession(command, cwd)
 
       if (signal) {
-        signal.addEventListener(
-          'abort',
-          () => {
-            session.killed = true
-            session.child.kill('SIGTERM')
-          },
-          { once: true },
-        )
+        signal.addEventListener('abort', () => void terminateSession(session), {
+          once: true,
+        })
       }
 
       await waitForSessionOutput(
@@ -1369,7 +1433,7 @@ File references can only be relative, never absolute.`,
     name: 'exec_stop',
     label: 'Exec Stop',
     description:
-      'Stop a background exec_command session (or all of them) that is no longer needed. Local sessions get SIGTERM, then SIGKILL after 3 seconds; SSH sessions get Ctrl-C. Returns the remaining output and exit status; no further reports are sent for stopped sessions.',
+      'Stop a background exec_command session (or all of them) that is no longer needed. Local sessions get SIGTERM, then SIGKILL after 3 seconds, together with every process their shell started; SSH sessions get Ctrl-C. Returns the remaining output and exit status; no further reports are sent for stopped sessions.',
     promptSnippet: 'Stop background exec_command sessions that are no longer needed.',
     parameters: Type.Object(
       {
@@ -1416,11 +1480,9 @@ File references can only be relative, never absolute.`,
     watches.clear()
     tracked.clear()
     if (ctx.hasUI) ctx.ui.setStatus(EXEC_STATUS_KEY, undefined)
-    for (const session of runningSessions.values()) {
-      session.killed = true
-      session.child.kill('SIGTERM')
-    }
+    const sessions = [...runningSessions.values()]
     runningSessions.clear()
+    await Promise.all(sessions.map((session) => terminateSession(session)))
     if (ctx.hasUI) ctx.ui.setStatus(TOOL_STATUS_KEY, undefined)
   })
 }
