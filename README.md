@@ -80,7 +80,9 @@ Truncated `exec_command` / `write_stdin` results point at the same log and line 
   and the footer shows `exec: N running`.
 - `exec_stop {session_id}` or `{all: true}` stops sessions that are no longer needed:
   SIGTERM, then SIGKILL after 3 s for local sessions, Ctrl-C for SSH sessions. A stopped
-  session sends no further notices.
+  session sends no further notices. On macOS and Linux a local command runs in its own
+  process group, and the signals go to the whole group, so processes its shell started
+  stop with it; Pi shutdown stops running sessions the same way.
 - `write_stdin` still reads or sends input at any time.
 
 SSH sessions report the same way through the `codex-tools:observe` protocol of the patched

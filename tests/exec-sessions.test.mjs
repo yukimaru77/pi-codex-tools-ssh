@@ -68,3 +68,43 @@ test('notify "exit" reports only on exit, with the session log line range', asyn
   assert.match(notice, /lines 1-3 of the session log/)
   assert.match(notice, /\| c\n\| Process exited with code 0/)
 })
+
+const isAlive = pid => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+async function exitsWithin(pid, ms) {
+  for (const deadline = Date.now() + ms; Date.now() < deadline; await delay(50)) if (!isAlive(pid)) return true
+  return !isAlive(pid)
+}
+async function startWithGrandchild(h, t) {
+  const started = await h.call('exec_command', { cmd: 'sleep 30 & echo "grandchild $!"; wait', shell: '/bin/bash', yield_time_ms: 300, login: false })
+  const grandchild = Number(text(started).match(/grandchild (\d+)/)[1])
+  t.after(() => { if (isAlive(grandchild)) process.kill(grandchild, 'SIGKILL') })
+  assert.ok(isAlive(grandchild))
+  return { id: started.details.session_id, grandchild }
+}
+
+test('exec_stop also stops the processes the command shell started', async t => {
+  const h = host()
+  t.after(h.shutdown)
+  const { id, grandchild } = await startWithGrandchild(h, t)
+
+  const stopped = text(await h.call('exec_stop', { session_id: id }))
+
+  assert.match(stopped, /terminated by a signal \(stopped\)/)
+  assert.ok(await exitsWithin(grandchild, 1000), `grandchild ${grandchild} is still running`)
+})
+
+test('Pi shutdown stops the processes the command shell of a background session started', async t => {
+  const h = host()
+  const { grandchild } = await startWithGrandchild(h, t)
+
+  await h.shutdown()
+
+  assert.ok(await exitsWithin(grandchild, 1000), `grandchild ${grandchild} is still running`)
+})
